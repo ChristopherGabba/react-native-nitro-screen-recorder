@@ -36,11 +36,14 @@ extension Int {
 enum Error: Swift.Error {
   case wrongAssetWriterStatus(AVAssetWriter.Status)
   case selfDeallocated
+  case sessionNotStarted
 }
 
 public final class BroadcastWriter {
 
   private var assetWriterSessionStarted: Bool = false
+  private var isFinished: Bool = false
+  private var addedInputs: [AVAssetWriterInput] = []
   private let assetWriterQueue: DispatchQueue
   private let assetWriter: AVAssetWriter
 
@@ -48,9 +51,9 @@ public final class BroadcastWriter {
     let videoWidth = screenSize.width * screenScale
     let videoHeight = screenSize.height * screenScale
 
-    // Ensure encoder-friendly even dimensions
-    let w = (Int(videoWidth) / 2) * 2
-    let h = (Int(videoHeight) / 2) * 2
+    // Ensure non-zero, encoder-friendly even dimensions
+    let w = max((Int(videoWidth) / 2) * 2, 2)
+    let h = max((Int(videoHeight) / 2) * 2, 2)
 
     // Decide codec: prefer HEVC when available
     let hevcSupported: Bool = {
@@ -88,7 +91,8 @@ public final class BroadcastWriter {
   }()
 
   private var audioSampleRate: Double {
-    AVAudioSession.sharedInstance().sampleRate
+    let rate = AVAudioSession.sharedInstance().sampleRate
+    return rate > 0 ? rate : 44100.0
   }
   private lazy var audioInput: AVAssetWriterInput = {
 
@@ -151,10 +155,8 @@ public final class BroadcastWriter {
       try assetWriter.error.map {
         throw $0
       }
-      inputs
-        .lazy
-        .filter(assetWriter.canAdd(_:))
-        .forEach(assetWriter.add(_:))
+      addedInputs = inputs.filter(assetWriter.canAdd(_:))
+      addedInputs.forEach(assetWriter.add(_:))
       try assetWriter.error.map {
         throw $0
       }
@@ -180,39 +182,38 @@ public final class BroadcastWriter {
       return false
     }
 
-    let isWriting = assetWriterQueue.sync {
-      assetWriter.status == .writing
-    }
-
-    guard isWriting else {
-      debugPrint(
-        "assetWriter.status",
-        assetWriter.status.description,
-        "assetWriter.error:",
-        assetWriter.error ?? "no error"
-      )
-      return false
-    }
-
-    assetWriterQueue.sync {
-      startSessionIfNeeded(sampleBuffer: sampleBuffer)
-    }
-
-    let capture: (CMSampleBuffer) -> Bool
-    switch sampleBufferType {
-    case .video:
-      capture = captureVideoOutput
-    case .audioApp:
-      capture = captureAudioOutput
-    case .audioMic:
-      capture = captureMicrophoneOutput
-    @unknown default:
-      debugPrint(#file, "Unknown type of sample buffer, \(sampleBufferType)")
-      capture = { _ in false }
-    }
-
+    // Perform status check, session start, and append atomically on assetWriterQueue
+    // so finish() cannot mark inputs as finished mid-append.
     return assetWriterQueue.sync {
-      capture(sampleBuffer)
+      guard !isFinished, assetWriter.status == .writing else {
+        debugPrint(
+          "assetWriter.status",
+          assetWriter.status.description,
+          "assetWriter.error:",
+          assetWriter.error ?? "no error"
+        )
+        return false
+      }
+
+      if !assetWriterSessionStarted {
+        // Start the writing session on the first video frame to avoid audio-only leading gaps.
+        guard sampleBufferType == .video else {
+          return false
+        }
+        startSessionIfNeeded(sampleBuffer: sampleBuffer)
+      }
+
+      switch sampleBufferType {
+      case .video:
+        return captureVideoOutput(sampleBuffer)
+      case .audioApp:
+        return captureAudioOutput(sampleBuffer)
+      case .audioMic:
+        return captureMicrophoneOutput(sampleBuffer)
+      @unknown default:
+        debugPrint(#file, "Unknown type of sample buffer, \(sampleBufferType)")
+        return false
+      }
     }
   }
 
@@ -226,17 +227,24 @@ public final class BroadcastWriter {
 
   public func finish() throws -> URL {
     return try assetWriterQueue.sync {
-      let group: DispatchGroup = .init()
-
-      inputs
-        .lazy
-        .filter { $0.isReadyForMoreMediaData }
-        .forEach { $0.markAsFinished() }
+      guard !isFinished else {
+        throw Error.wrongAssetWriterStatus(assetWriter.status)
+      }
+      isFinished = true
 
       let status = assetWriter.status
       guard status == .writing else {
         throw Error.wrongAssetWriterStatus(status)
       }
+
+      guard assetWriterSessionStarted else {
+        assetWriter.cancelWriting()
+        throw Error.sessionNotStarted
+      }
+
+      addedInputs.forEach { $0.markAsFinished() }
+
+      let group: DispatchGroup = .init()
       group.enter()
 
       var error: Swift.Error?

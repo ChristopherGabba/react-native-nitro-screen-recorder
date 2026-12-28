@@ -11,42 +11,110 @@ import {
 import { type ConfigProps } from '../@types';
 import { ScreenRecorderLog } from '../support/ScreenRecorderLog';
 import assert from 'assert';
-//───────────────────────────────────────────────────────────────────────────
-// Helper: pull DEVELOPMENT_TEAM from the main-app target’s build settings
-//───────────────────────────────────────────────────────────────────────────
-function getMainAppDevelopmentTeam(
+
+const isRecord = (value: unknown): value is Record<string, any> =>
+  typeof value === 'object' && value !== null;
+
+const getNormalizedString = (value: unknown): string | undefined =>
+  typeof value === 'string' ? value.replace(/"/g, '') : undefined;
+
+const getRefKey = (ref: unknown): string | undefined => {
+  if (typeof ref === 'string') return ref;
+  if (isRecord(ref) && typeof ref.value === 'string') return ref.value;
+  return undefined;
+};
+
+function getMainAppBuildSettings(
   pbx: any,
-  l: typeof ScreenRecorderLog
-): string | null {
-  const configs = pbx.pbxXCBuildConfigurationSection();
+  extensionTargetName: string
+): Record<string, any>[] {
+  const objects = pbx?.hash?.project?.objects;
+  const nativeTargets = objects?.PBXNativeTarget;
+  const configLists = objects?.XCConfigurationList;
+  const configs = pbx.pbxXCBuildConfigurationSection?.();
 
-  for (const key in configs) {
-    const config = configs[key];
-    const bs = config.buildSettings;
-    if (!bs || !bs.PRODUCT_NAME) continue;
+  if (!isRecord(configs)) return [];
 
-    const productName = bs.PRODUCT_NAME?.replace(/"/g, '');
-    // Ignore other extensions/widgets
-    if (
-      productName &&
-      (productName.includes('Extension') || productName.includes('Widget'))
-    ) {
-      continue;
-    }
+  if (isRecord(nativeTargets) && isRecord(configLists)) {
+    for (const [key, target] of Object.entries(nativeTargets)) {
+      if (key.endsWith('_comment') || !isRecord(target)) continue;
+      const productType = getNormalizedString(target.productType);
+      if (productType !== 'com.apple.product-type.application') continue;
 
-    const developmentTeam = bs.DEVELOPMENT_TEAM?.replace(/"/g, '');
-    if (developmentTeam) {
-      l.log(
-        `Found DEVELOPMENT_TEAM='${developmentTeam}' from main app configuration.`
-      );
-      return developmentTeam;
+      const listKey = getRefKey(target.buildConfigurationList);
+      const list = listKey ? configLists[listKey] : undefined;
+      const buildConfigs = isRecord(list) ? list.buildConfigurations : null;
+      if (!Array.isArray(buildConfigs)) continue;
+
+      const settings = buildConfigs
+        .map((ref: unknown) => {
+          const refKey = getRefKey(ref);
+          const cfg = refKey ? configs[refKey] : undefined;
+          return isRecord(cfg) && isRecord(cfg.buildSettings)
+            ? cfg.buildSettings
+            : null;
+        })
+        .filter((bs): bs is Record<string, any> => bs !== null);
+
+      if (settings.length > 0) return settings;
     }
   }
 
-  l.error(
-    'No DEVELOPMENT_TEAM found in main app build settings. Developer will need to manually add Dev Team.'
-  );
-  return null;
+  const fallback: Record<string, any>[] = [];
+  for (const [key, cfg] of Object.entries(configs)) {
+    if (key.endsWith('_comment') || !isRecord(cfg)) continue;
+    const bs = cfg.buildSettings;
+    if (!isRecord(bs) || !bs.PRODUCT_NAME) continue;
+
+    const productName = getNormalizedString(bs.PRODUCT_NAME);
+    if (
+      productName &&
+      (productName === extensionTargetName ||
+        productName.includes('Extension') ||
+        productName.includes('Widget'))
+    ) {
+      continue;
+    }
+    fallback.push(bs);
+  }
+  return fallback;
+}
+
+//───────────────────────────────────────────────────────────────────────────
+// Helper: pull DEVELOPMENT_TEAM & IPHONEOS_DEPLOYMENT_TARGET from main app
+//───────────────────────────────────────────────────────────────────────────
+function getMainAppBuildMetadata(
+  pbx: any,
+  extensionTargetName: string,
+  l: typeof ScreenRecorderLog
+): { developmentTeam: string | null; deploymentTarget: string | null } {
+  const settingsList = getMainAppBuildSettings(pbx, extensionTargetName);
+  let developmentTeam: string | null = null;
+  let deploymentTarget: string | null = null;
+
+  for (const bs of settingsList) {
+    if (!developmentTeam) {
+      const team = getNormalizedString(bs.DEVELOPMENT_TEAM);
+      if (team) {
+        l.log(`Found DEVELOPMENT_TEAM='${team}' from main app configuration.`);
+        developmentTeam = team;
+      }
+    }
+    if (!deploymentTarget) {
+      const target = getNormalizedString(bs.IPHONEOS_DEPLOYMENT_TARGET);
+      if (target) {
+        deploymentTarget = target;
+      }
+    }
+  }
+
+  if (!developmentTeam) {
+    l.error(
+      'No DEVELOPMENT_TEAM found in main app build settings. Developer will need to manually add Dev Team.'
+    );
+  }
+
+  return { developmentTeam, deploymentTarget };
 }
 
 //───────────────────────────────────────────────────────────────────────────
@@ -69,13 +137,15 @@ export const withBroadcastExtensionXcodeProject: ConfigPlugin<ConfigProps> = (
     );
 
     /* ------------------------------------------------------------------ */
-    /* 0. Resolve DEVELOPMENT_TEAM (props override > auto-detect > none)  */
+    /* 0. Resolve DEVELOPMENT_TEAM & IPHONEOS_DEPLOYMENT_TARGET           */
     /* ------------------------------------------------------------------ */
-    const detectedDevTeam = getMainAppDevelopmentTeam(
-      xcodeProject,
-      ScreenRecorderLog
-    );
-    const devTeam = detectedDevTeam ?? undefined;
+    const { developmentTeam: detectedDevTeam, deploymentTarget } =
+      getMainAppBuildMetadata(
+        xcodeProject,
+        extensionTargetName,
+        ScreenRecorderLog
+      );
+    const devTeam = detectedDevTeam ?? newConfig.ios?.appleTeamId ?? undefined;
 
     /* ------------------------------------------------------------------ */
     /* 1. Bail out early if target/group already exist                    */
@@ -89,9 +159,14 @@ export const withBroadcastExtensionXcodeProject: ConfigPlugin<ConfigProps> = (
     }
 
     const existingGroups = xcodeProject.hash.project.objects.PBXGroup;
-    const groupExists = Object.values(existingGroups).some(
-      (group: any) => group && group.name === extensionTargetName
-    );
+    const groupExists =
+      isRecord(existingGroups) &&
+      Object.entries(existingGroups).some(
+        ([key, group]) =>
+          !key.endsWith('_comment') &&
+          isRecord(group) &&
+          getNormalizedString(group.name) === extensionTargetName
+      );
     if (groupExists) {
       ScreenRecorderLog.log(
         `${extensionTargetName} group already exists in project. Skipping…`
@@ -110,17 +185,24 @@ export const withBroadcastExtensionXcodeProject: ConfigPlugin<ConfigProps> = (
       extensionTargetName
     );
 
-    // 2.2 Add the new PBXGroup to the top level group
-    const groups = pbx.hash.project.objects.PBXGroup;
-    Object.keys(groups).forEach(function (key) {
-      if (
-        typeof groups[key] === 'object' &&
-        groups[key].name === undefined &&
-        groups[key].path === undefined
-      ) {
-        pbx.addToPbxGroup(extGroup.uuid, key);
-      }
-    });
+    // 2.2 Add the new PBXGroup to the root mainGroup
+    const mainGroupKey = pbx.getFirstProject?.()?.firstProject?.mainGroup;
+    if (mainGroupKey) {
+      pbx.addToPbxGroup(extGroup.uuid, mainGroupKey);
+    } else {
+      const groups = pbx.hash.project.objects.PBXGroup;
+      Object.keys(groups).forEach(function (key) {
+        if (
+          !key.endsWith('_comment') &&
+          typeof groups[key] === 'object' &&
+          groups[key] !== null &&
+          groups[key].name === undefined &&
+          groups[key].path === undefined
+        ) {
+          pbx.addToPbxGroup(extGroup.uuid, key);
+        }
+      });
+    }
 
     // 2.3 WORK AROUND for addTarget BUG (from OneSignal)
     // Xcode projects don't contain these if there is only one target
@@ -156,11 +238,29 @@ export const withBroadcastExtensionXcodeProject: ConfigPlugin<ConfigProps> = (
     /* 3. Build-settings tweaks                                           */
     /* ------------------------------------------------------------------ */
     const configurations = xcodeProject.pbxXCBuildConfigurationSection();
-    for (const key in configurations) {
-      const cfg = configurations[key];
+    const targetConfigKeys = new Set<string>();
+    const targetConfigListKey = getRefKey(
+      target?.pbxNativeTarget?.buildConfigurationList
+    );
+    const configList = targetConfigListKey
+      ? projObjects.XCConfigurationList?.[targetConfigListKey]
+      : undefined;
+    if (isRecord(configList) && Array.isArray(configList.buildConfigurations)) {
+      for (const ref of configList.buildConfigurations) {
+        const refKey = getRefKey(ref);
+        if (refKey) targetConfigKeys.add(refKey);
+      }
+    }
+
+    for (const [key, cfg] of Object.entries(configurations)) {
+      if (key.endsWith('_comment') || !isRecord(cfg)) continue;
       const b = cfg.buildSettings;
-      if (!b) continue;
-      if (b.PRODUCT_NAME === `"${extensionTargetName}"`) {
+      if (!isRecord(b)) continue;
+      const matchesTarget =
+        targetConfigKeys.size > 0
+          ? targetConfigKeys.has(key)
+          : getNormalizedString(b.PRODUCT_NAME) === extensionTargetName;
+      if (matchesTarget) {
         b.CLANG_ENABLE_MODULES = 'YES';
         b.INFOPLIST_FILE = `"${extensionTargetName}/BroadcastExtension-Info.plist"`;
         b.CODE_SIGN_ENTITLEMENTS = `"${extensionTargetName}/BroadcastExtension.entitlements"`;
@@ -172,8 +272,12 @@ export const withBroadcastExtensionXcodeProject: ConfigPlugin<ConfigProps> = (
         b.SWIFT_VERSION = '5.0';
         b.SWIFT_EMIT_LOC_STRINGS = 'YES';
         b.SWIFT_OBJC_BRIDGING_HEADER = `"${extensionTargetName}/BroadcastExtension-Bridging-Header.h"`;
-        b.HEADER_SEARCH_PATHS = `"$(SRCROOT)/${extensionTargetName}"`;
+        b.HEADER_SEARCH_PATHS = [
+          '"$(inherited)"',
+          `"$(SRCROOT)/${extensionTargetName}"`,
+        ];
         b.TARGETED_DEVICE_FAMILY = TARGETED_DEVICE_FAMILY;
+        if (deploymentTarget) b.IPHONEOS_DEPLOYMENT_TARGET = deploymentTarget;
         if (devTeam) b.DEVELOPMENT_TEAM = devTeam;
       }
     }

@@ -8,7 +8,7 @@ export class FileManager {
   static async readFile(path: string): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       fs.readFile(path, 'utf8', (err, data) => {
-        if (err || !data) {
+        if (err) {
           ScreenRecorderLog.error("Couldn't read file:" + path);
           reject(err);
           return;

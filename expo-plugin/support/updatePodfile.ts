@@ -8,24 +8,30 @@ import { ScreenRecorderLog } from './ScreenRecorderLog';
 import { FileManager } from './FileManager';
 import type { ConfigProps } from '../@types';
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 export async function updatePodfile(iosPath: string, props: ConfigProps) {
   const podfilePath = `${iosPath}/Podfile`;
   let podfile = await FileManager.readFile(podfilePath);
+  const targetName = getBroadcastExtensionTargetName(props);
 
-  // Skip if already present
-  if (podfile.includes(getBroadcastExtensionTargetName(props))) {
+  // Match an exact `target '<targetName>' do` declaration rather than a substring,
+  // so an app name like `NitroScreenRecorderExample` doesn't collide with `ScreenRecorder`.
+  const existingTargetRegex = new RegExp(
+    `^\\s*target\\s+['"]${escapeRegExp(targetName)}['"]\\s+do\\b`,
+    'm'
+  );
+  if (existingTargetRegex.test(podfile)) {
     ScreenRecorderLog.log('Extension target already in Podfile. Skipping…');
     return;
   }
 
-  // Inject snippet into every `target 'Something' do … end` that looks like an iOS app
-  podfile = podfile.replace(/target ['"][^'"]+['"] do([\s\S]*?)end/g, (block) =>
-    block.replace(
-      /\nend$/,
-      `${getBroadcastExtensionPodfileSnippet(props)}\nend`
-    )
-  );
+  const snippet = getBroadcastExtensionPodfileSnippet(props).trim();
+  const separator = podfile.endsWith('\n') ? '\n' : '\n\n';
+  podfile = `${podfile}${separator}${snippet}\n`;
 
   await fs.promises.writeFile(podfilePath, podfile, 'utf8');
-  ScreenRecorderLog.log('Inserted BroadcastExtension into Podfile.');
+  ScreenRecorderLog.log(`Inserted ${targetName} target into Podfile.`);
 }

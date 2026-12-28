@@ -14,7 +14,6 @@ import BEUpdaterManager from '../support/BEUpdateManager';
 import { ScreenRecorderLog } from '../support/ScreenRecorderLog';
 import { type ConfigProps } from '../@types';
 
-const SAMPLE_HANDLER_FILE = 'SampleHandler.swift';
 /**
  * Copies the ReplayKit Broadcast Upload Extension templates into the iOS
  * project and patches them so their App Group + bundle versions match the
@@ -44,10 +43,6 @@ export const withBroadcastExtensionFiles: ConfigPlugin<ConfigProps> = (
         const targetFile = `${iosPath}/${targetName}/${extFile}`;
         await FileManager.copyFile(`${sourceDir}/${extFile}`, targetFile);
       }
-
-      const sourceSamplePath = `${sourceDir}/${SAMPLE_HANDLER_FILE}`;
-      const targetSamplePath = `${iosPath}/${targetName}/${SAMPLE_HANDLER_FILE}`;
-      await FileManager.copyFile(sourceSamplePath, targetSamplePath);
 
       ScreenRecorderLog.log(
         `Copied broadcast extension files to ${iosPath}/${targetName}`

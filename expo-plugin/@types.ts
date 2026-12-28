@@ -46,9 +46,18 @@ export interface ConfigProps {
    */
   iosAppGroupIdentifier?: string;
   /**
-   * Provies a means for customizing the ios broadcast extension bundle identifier.
+   * Provides a means for customizing the ios broadcast extension bundle identifier.
    */
   iosExtensionBundleIdentifier?: string;
+  /**
+   * Whether to disable the experimental Expo appExtensions configuration.
+   * When true, skips applying the iOS broadcast extension configuration.
+   *
+   * @platform iOS
+   * @default false
+   * @example true
+   */
+  disableExperimental?: boolean;
   /**
    * Whether to display detailed plugin logs during the build process.
    * Useful for debugging configuration issues during development.

@@ -12,11 +12,10 @@ export const getBroadcastExtensionTargetName = (props: ConfigProps) => {
 // Podfile configuration for ReplayKit (if needed for dependencies)
 export const getBroadcastExtensionPodfileSnippet = (props: ConfigProps) => {
   const targetName = getBroadcastExtensionTargetName(props);
-  return `
-  target '${targetName}' do
-    # ReplayKit is a system framework, no pods needed typically
-    # Add any specific pods for broadcast extension here if needed
-  end`;
+  return `target '${targetName}' do
+  # ReplayKit is a system framework, no pods needed typically
+  # Add any specific pods for broadcast extension here if needed
+end`;
 };
 
 // Template replacement patterns

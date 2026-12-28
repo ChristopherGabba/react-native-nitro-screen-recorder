@@ -8,6 +8,7 @@ import type { ConfigProps } from './@types';
 import { withBroadcastExtension } from './ios/withBroadcastExtension';
 import { withAndroidScreenRecording } from './android/withAndroidScreenRecording';
 import { validatePluginProps } from './support/validatePluginProps';
+import { ScreenRecorderLog } from './support/ScreenRecorderLog';
 
 const pkg = require('../package.json');
 
@@ -16,6 +17,7 @@ const MICROPHONE_USAGE = 'Allow $(PRODUCT_NAME) to access your microphone';
 
 const withScreenRecorder: ConfigPlugin<ConfigProps> = (config, props = {}) => {
   validatePluginProps(props);
+  ScreenRecorderLog.setEnabled(props.showPluginLogs === true);
 
   /*---------------IOS-------------------- */
   if (config.ios == null) config.ios = {};
@@ -32,18 +34,22 @@ const withScreenRecorder: ConfigPlugin<ConfigProps> = (config, props = {}) => {
     config.ios.infoPlist.NSMicrophoneUsageDescription =
       props.microphonePermissionText ??
       (config.ios.infoPlist.NSMicrophoneUsageDescription as
-        | string
-        | undefined) ??
+        string | undefined) ??
       MICROPHONE_USAGE;
   }
 
-  config = withBroadcastExtension(config, props);
+  if (props.disableExperimental !== true) {
+    config = withBroadcastExtension(config, props);
+  }
 
   /*---------------ANDROID-------------------- */
+  const includeMicrophone = props.enableMicrophonePermission !== false;
   const androidPermissions: string[] = [
-    // already conditionally added
-    ...(props.enableMicrophonePermission !== false
-      ? ['android.permission.RECORD_AUDIO']
+    ...(includeMicrophone
+      ? [
+          'android.permission.RECORD_AUDIO',
+          'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+        ]
       : []),
     'android.permission.FOREGROUND_SERVICE',
     'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION',

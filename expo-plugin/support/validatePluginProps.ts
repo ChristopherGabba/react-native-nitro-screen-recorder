@@ -11,13 +11,14 @@ const VALID_PLUGIN_PROP_NAMES: string[] = [
   'iosBroadcastExtensionTargetName',
   'iosAppGroupIdentifier',
   'iosExtensionBundleIdentifier',
+  'disableExperimental',
 ];
 
 /**
  * Validate a single props object. Throws on invalid types or unknown properties.
  */
 export function validatePluginProps(props: ConfigProps): void {
-  if (props == null || typeof props !== 'object') {
+  if (props == null || typeof props !== 'object' || Array.isArray(props)) {
     throw new Error(
       `${PLUGIN_NAME}: expected props to be an object, got ${typeof props}`
     );
@@ -65,21 +66,49 @@ export function validatePluginProps(props: ConfigProps): void {
   }
 
   if (
-    props.iosBroadcastExtensionTargetName !== undefined &&
-    props.iosBroadcastExtensionTargetName.includes(' ')
+    props.disableExperimental !== undefined &&
+    typeof props.disableExperimental !== 'boolean'
   ) {
-    throw new Error(
-      `${PLUGIN_NAME}: 'iosBroadcastExtensionTargetName' cannot have spaces.`
-    );
+    throw new Error(`${PLUGIN_NAME}: 'disableExperimental' must be a boolean.`);
   }
 
-  if (
-    props.iosAppGroupIdentifier !== undefined &&
-    !props.iosAppGroupIdentifier.startsWith('group')
-  ) {
-    throw new Error(
-      `${PLUGIN_NAME}: 'iosAppGroupIdentifier' must start with group! Try changing to "group.(insert main app bundle id) or removing this line and letting the plugin manage the app group name for you.`
-    );
+  if (props.iosBroadcastExtensionTargetName !== undefined) {
+    if (
+      typeof props.iosBroadcastExtensionTargetName !== 'string' ||
+      props.iosBroadcastExtensionTargetName.length === 0
+    ) {
+      throw new Error(
+        `${PLUGIN_NAME}: 'iosBroadcastExtensionTargetName' must be a non-empty string.`
+      );
+    }
+    if (props.iosBroadcastExtensionTargetName.includes(' ')) {
+      throw new Error(
+        `${PLUGIN_NAME}: 'iosBroadcastExtensionTargetName' cannot have spaces.`
+      );
+    }
+  }
+
+  if (props.iosExtensionBundleIdentifier !== undefined) {
+    if (
+      typeof props.iosExtensionBundleIdentifier !== 'string' ||
+      props.iosExtensionBundleIdentifier.length === 0 ||
+      props.iosExtensionBundleIdentifier.includes(' ')
+    ) {
+      throw new Error(
+        `${PLUGIN_NAME}: 'iosExtensionBundleIdentifier' must be a non-empty string without spaces.`
+      );
+    }
+  }
+
+  if (props.iosAppGroupIdentifier !== undefined) {
+    if (
+      typeof props.iosAppGroupIdentifier !== 'string' ||
+      !props.iosAppGroupIdentifier.startsWith('group')
+    ) {
+      throw new Error(
+        `${PLUGIN_NAME}: 'iosAppGroupIdentifier' must start with group! Try changing to "group.(insert main app bundle id) or removing this line and letting the plugin manage the app group name for you.`
+      );
+    }
   }
 
   const invalidKeys = Object.keys(props).filter(

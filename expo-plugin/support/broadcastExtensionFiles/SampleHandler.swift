@@ -35,7 +35,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
   private var writer: BroadcastWriter?
   private let fileManager: FileManager = .default
   private let nodeURL: URL
+  private let stateLock = NSLock()
   private var sawMicBuffers = false
+  private var hasFinalized = false
+  private var isObservingStopSignal = false
 
   // MARK: – Init
   override init() {
@@ -46,17 +49,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
     fileManager.removeFileIfExists(url: nodeURL)
     super.init()
   }
-  
+
   deinit {
-    CFNotificationCenterRemoveObserver(
-      CFNotificationCenterGetDarwinNotifyCenter(),
-      UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque()),
-      SampleHandler.stopNotificationName,
-      nil
-    )
+    stopListeningForStopSignal()
   }
-  
+
   private func startListeningForStopSignal() {
+    stateLock.lock()
+    if isObservingStopSignal {
+      stateLock.unlock()
+      return
+    }
+    isObservingStopSignal = true
+    stateLock.unlock()
+
     let center = CFNotificationCenterGetDarwinNotifyCenter()
 
     CFNotificationCenterAddObserver(
@@ -80,14 +86,35 @@ final class SampleHandler: RPBroadcastSampleHandler {
     )
   }
 
+  private func stopListeningForStopSignal() {
+    stateLock.lock()
+    let shouldRemove = isObservingStopSignal
+    isObservingStopSignal = false
+    stateLock.unlock()
+
+    guard shouldRemove else { return }
+
+    CFNotificationCenterRemoveObserver(
+      CFNotificationCenterGetDarwinNotifyCenter(),
+      UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque()),
+      SampleHandler.stopNotificationName,
+      nil
+    )
+  }
+
   // MARK: – Broadcast lifecycle
   override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+    stateLock.lock()
+    hasFinalized = false
+    sawMicBuffers = false
+    stateLock.unlock()
+
     startListeningForStopSignal()
 
     guard let groupID = hostAppGroupIdentifier else {
       finishBroadcastWithError(
         NSError(
-          domain: "SampleHandler", 
+          domain: "SampleHandler",
           code: 1,
           userInfo: [NSLocalizedDescriptionKey: "Missing app group identifier"]
         )
@@ -134,8 +161,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
   ) {
     guard let writer else { return }
 
-    if sampleBufferType == .audioMic { 
-      sawMicBuffers = true 
+    if sampleBufferType == .audioMic {
+      stateLock.lock()
+      sawMicBuffers = true
+      stateLock.unlock()
     }
 
     do {
@@ -145,58 +174,84 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
   }
 
-  override func broadcastPaused() { 
-    writer?.pause() 
+  override func broadcastPaused() {
+    writer?.pause()
   }
-  
-  override func broadcastResumed() { 
-    writer?.resume() 
+
+  override func broadcastResumed() {
+    writer?.resume()
   }
 
   private func stopBroadcastGracefully() {
+    // ReplayKit does not invoke `broadcastFinished()` when terminating via
+    // `finishBroadcastWithError(nil)`, so finalize and persist the recording first.
+    finalizeBroadcastIfNeeded()
     finishBroadcastGracefully(self)
   }
-  
+
   override func broadcastFinished() {
+    finalizeBroadcastIfNeeded()
+  }
+
+  private func finalizeBroadcastIfNeeded() {
+    stateLock.lock()
+    if hasFinalized {
+      stateLock.unlock()
+      return
+    }
+    hasFinalized = true
+    let micWasUsed = sawMicBuffers
+    stateLock.unlock()
+
+    stopListeningForStopSignal()
+
     guard let writer else { return }
+    self.writer = nil
 
     // Finish writing
     let outputURL: URL
     do {
       outputURL = try writer.finish()
     } catch {
-      // Writer failed, but we can't call finishBroadcastWithError here
-      // as we're already in the finish process
+      fileManager.removeFileIfExists(url: nodeURL)
       return
     }
 
-    guard let groupID = hostAppGroupIdentifier else { return }
+    guard let groupID = hostAppGroupIdentifier else {
+      fileManager.removeFileIfExists(url: outputURL)
+      return
+    }
 
     // Get container directory
     guard let containerURL = fileManager
       .containerURL(forSecurityApplicationGroupIdentifier: groupID)?
       .appendingPathComponent("Library/Documents/", isDirectory: true)
-    else { return }
+    else {
+      fileManager.removeFileIfExists(url: outputURL)
+      return
+    }
 
     // Create directory if needed
     do {
       try fileManager.createDirectory(at: containerURL, withIntermediateDirectories: true)
     } catch {
+      fileManager.removeFileIfExists(url: outputURL)
       return
     }
 
     // Move file to shared container
     let destination = containerURL.appendingPathComponent(outputURL.lastPathComponent)
+    fileManager.removeFileIfExists(url: destination)
     do {
       try fileManager.moveItem(at: outputURL, to: destination)
     } catch {
-      // File move failed, but we can't error out at this point
+      fileManager.removeFileIfExists(url: outputURL)
       return
     }
 
     // Persist microphone state
     UserDefaults(suiteName: groupID)?
-      .set(sawMicBuffers, forKey: "LastBroadcastMicrophoneWasEnabled")
+      .set(micWasUsed, forKey: "LastBroadcastMicrophoneWasEnabled")
   }
 }
 

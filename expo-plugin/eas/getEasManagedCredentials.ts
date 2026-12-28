@@ -11,14 +11,37 @@ export default function getEasManagedCredentialsConfigExtra(
   config: ExpoConfig,
   props: ConfigProps
 ): { [k: string]: any } {
-  const providedExtensionBundleId = !!props.iosExtensionBundleIdentifier;
-  if (!providedExtensionBundleId && !config.ios?.bundleIdentifier) {
+  const needsMainBundleId =
+    !props.iosExtensionBundleIdentifier || !props.iosAppGroupIdentifier;
+  if (needsMainBundleId) {
     assert(
       config.ios?.bundleIdentifier,
       "Missing 'ios.bundleIdentifier' in app config"
     );
   }
+
+  const mainBundleId = config.ios?.bundleIdentifier ?? '';
   const extensionTargetName = getBroadcastExtensionTargetName(props);
+  const bundleIdentifier = getBroadcastExtensionBundleIdentifier(
+    mainBundleId,
+    props
+  );
+  const appGroup = getAppGroup(mainBundleId, props);
+
+  const existingExtensions: any[] =
+    config.extra?.eas?.build?.experimental?.ios?.appExtensions ?? [];
+  const nextEntry = {
+    targetName: extensionTargetName,
+    bundleIdentifier,
+    entitlements: {
+      'com.apple.security.application-groups': [appGroup],
+    },
+  };
+  const filteredExtensions = existingExtensions.filter(
+    (ext) =>
+      ext?.targetName !== extensionTargetName &&
+      ext?.bundleIdentifier !== bundleIdentifier
+  );
 
   return {
     ...config.extra,
@@ -30,22 +53,7 @@ export default function getEasManagedCredentialsConfigExtra(
           ...config.extra?.eas?.build?.experimental,
           ios: {
             ...config.extra?.eas?.build?.experimental?.ios,
-            appExtensions: [
-              ...(config.extra?.eas?.build?.experimental?.ios?.appExtensions ??
-                []),
-              {
-                targetName: extensionTargetName,
-                bundleIdentifier: getBroadcastExtensionBundleIdentifier(
-                  config?.ios?.bundleIdentifier!,
-                  props
-                ),
-                entitlements: {
-                  'com.apple.security.application-groups': [
-                    getAppGroup(config?.ios?.bundleIdentifier!, props),
-                  ],
-                },
-              },
-            ],
+            appExtensions: [...filteredExtensions, nextEntry],
           },
         },
       },

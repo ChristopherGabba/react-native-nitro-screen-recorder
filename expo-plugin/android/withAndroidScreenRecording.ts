@@ -7,8 +7,14 @@ import type { ConfigProps } from '../@types';
 import { ScreenRecorderLog } from '../support/ScreenRecorderLog';
 
 export const withAndroidScreenRecording: ConfigPlugin<ConfigProps> = (
-  config
+  config,
+  props = {}
 ) => {
+  const includeMicrophone = props.enableMicrophonePermission !== false;
+  const foregroundServiceType = includeMicrophone
+    ? 'mediaProjection|microphone'
+    : 'mediaProjection';
+
   // Add permissions and services to AndroidManifest.xml
   config = withAndroidManifest(config, (mod) => {
     ScreenRecorderLog.log(
@@ -39,15 +45,17 @@ export const withAndroidScreenRecording: ConfigPlugin<ConfigProps> = (
           'android:name': serviceName,
           'android:enabled': 'true',
           'android:exported': 'false',
-          'android:foregroundServiceType': 'mediaProjection',
+          'android:foregroundServiceType': foregroundServiceType,
         },
       });
       ScreenRecorderLog.log(
         `✅ Added Global ScreenRecordingService to AndroidManifest.xml`
       );
     } else {
+      existingService.$['android:foregroundServiceType'] =
+        foregroundServiceType;
       ScreenRecorderLog.log(
-        `ℹ️ Global ScreenRecordingService already exists in AndroidManifest.xml`
+        `ℹ️ Updated Global ScreenRecordingService in AndroidManifest.xml`
       );
     }
 
@@ -142,11 +150,10 @@ function addKotlinScreenRecordingSupport(content: string): string {
     }
   } else {
     if (!content.includes('NitroScreenRecorder.handleActivityResult')) {
-      const onActivityResultRegex =
-        /(override\s+fun\s+onActivityResult\s*\([^)]*\)\s*\{[^}]*)(super\.onActivityResult[^}]*)/;
-      const match = content.match(onActivityResultRegex);
+      const superCallRegex = /(super\.onActivityResult\([^\n]*\))/;
+      const match = content.match(superCallRegex);
 
-      if (match && match[1] && match[2]) {
+      if (match && match[1]) {
         const screenRecordingHandler = `
     
     try {
@@ -157,8 +164,8 @@ function addKotlinScreenRecordingSupport(content: string): string {
       e.printStackTrace()
     }`;
         content = content.replace(
-          onActivityResultRegex,
-          match[1] + match[2] + screenRecordingHandler
+          superCallRegex,
+          match[1] + screenRecordingHandler
         );
         ScreenRecorderLog.log(
           '✅ Added screen recording handler to existing onActivityResult method'
@@ -231,10 +238,9 @@ function addJavaScreenRecordingSupport(content: string): string {
     }
   } else {
     if (!content.includes('NitroScreenRecorder.handleActivityResult')) {
-      const onActivityResultRegex =
-        /(@Override\s+public\s+void\s+onActivityResult\s*\([^)]*\)\s*\{[^}]*)(super\.onActivityResult[^}]*)/;
-      const match = content.match(onActivityResultRegex);
-      if (match && match[1] && match[2]) {
+      const superCallRegex = /(super\.onActivityResult\([^\n]*\);)/;
+      const match = content.match(superCallRegex);
+      if (match && match[1]) {
         const screenRecordingHandler = `
     
     try {
@@ -245,8 +251,8 @@ function addJavaScreenRecordingSupport(content: string): string {
       e.printStackTrace();
     }`;
         content = content.replace(
-          onActivityResultRegex,
-          match[1] + match[2] + screenRecordingHandler
+          superCallRegex,
+          match[1] + screenRecordingHandler
         );
         ScreenRecorderLog.log(
           '✅ Added screen recording handler to existing onActivityResult method'
