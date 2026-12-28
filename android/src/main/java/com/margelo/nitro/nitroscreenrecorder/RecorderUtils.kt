@@ -95,7 +95,7 @@ object RecorderUtils {
     }
 
     val timestamp =
-      SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+      SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
     val fileName = "${prefix}_$timestamp.mp4"
     val file = File(directory, fileName)
     Log.d(TAG, "📁 Created output file: ${file.absolutePath}")
@@ -107,20 +107,23 @@ object RecorderUtils {
   */
   fun getVideoDuration(file: File): Double {
     if (!file.exists()) return 0.0
+    val retriever = MediaMetadataRetriever()
     return try {
-      val retriever = MediaMetadataRetriever().apply {
-        setDataSource(file.absolutePath)
-      }
+      retriever.setDataSource(file.absolutePath)
       // extract as ms, convert to Double, divide by 1000
-      val seconds = retriever
+      retriever
         .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-        ?.toDouble()
+        ?.toDoubleOrNull()
         ?.div(1_000.0) ?: 0.0
-      retriever.release()
-      seconds
     } catch (e: Exception) {
       Log.w(TAG, "Could not get video duration: ${e.message}")
       0.0
+    } finally {
+      try {
+        retriever.release()
+      } catch (e: Exception) {
+        Log.w(TAG, "Failed to release MediaMetadataRetriever: ${e.message}")
+      }
     }
   }
 
@@ -229,18 +232,24 @@ object RecorderUtils {
         }
       }
 
-      // Replace original with optimized version
-      if (inputFile.delete()) {
+      // Safely swap original with optimized version without risking data loss
+      val backupFile = File(inputFile.parent, "${inputFile.nameWithoutExtension}_backup.mp4")
+      if (backupFile.exists()) {
+        backupFile.delete()
+      }
+      if (inputFile.renameTo(backupFile)) {
         if (tempFile.renameTo(inputFile)) {
+          backupFile.delete()
           Log.d(TAG, "✅ MP4 optimization complete: ${inputFile.absolutePath}")
           return inputFile
         } else {
-          Log.e(TAG, "❌ Failed to rename optimized file")
+          Log.e(TAG, "❌ Failed to rename optimized file; restoring original")
+          backupFile.renameTo(inputFile)
           tempFile.delete()
           return inputFile
         }
       } else {
-        Log.e(TAG, "❌ Failed to delete original file")
+        Log.e(TAG, "❌ Failed to stage original file for swap; keeping original")
         tempFile.delete()
         return inputFile
       }

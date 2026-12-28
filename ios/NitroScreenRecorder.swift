@@ -30,6 +30,7 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   private var isGlobalRecordingActive: Bool = false
   private var globalRecordingInitiatedByThisPackage: Bool = false
   private var onInAppRecordingFinishedCallback: RecordingFinishedCallback?
+  private let listenerLock = NSLock()
   private var recordingEventListeners: [ScreenRecordingListenerType] = []
   public var broadcastPickerEventListeners: [Listener<BroadcastPickerViewListener>] = []
   private var nextListenerId: Double = 0
@@ -115,9 +116,7 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
 
         // Check if there are any presented view controllers
         guard
-          let windowScene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first,
-          let window = windowScene.windows.first(where: { $0.isKeyWindow }),
+          let window = self.findKeyWindow(),
           let rootVC = window.rootViewController
         else {
           return
@@ -144,12 +143,16 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
     isBroadcastModalShowing = false
 
     // Notify all listeners that the modal was dismissed
-    broadcastPickerEventListeners.forEach { $0.callback(.dismissed) }
+    listenerLock.lock()
+    let listeners = broadcastPickerEventListeners
+    listenerLock.unlock()
+    listeners.forEach { $0.callback(.dismissed) }
   }
 
   @objc private func handleScreenRecordingChange() {
     let type: RecordingEventType
     let reason: RecordingEventReason
+    let initiatedByPackage: Bool
 
     if UIScreen.main.isCaptured {
       reason = .began
@@ -159,24 +162,32 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
         type = .global
         isGlobalRecordingActive = true
       }
+      initiatedByPackage = globalRecordingInitiatedByThisPackage
     } else {
       reason = .ended
       if inAppRecordingActive {
         type = .withinapp
+        initiatedByPackage = true
       } else {
         type = .global
         isGlobalRecordingActive = false
-        globalRecordingInitiatedByThisPackage = false // Reset when global recording ends
+        initiatedByPackage = globalRecordingInitiatedByThisPackage
+        globalRecordingInitiatedByThisPackage = false  // Reset when global recording ends
       }
     }
-    
+
     let event = ScreenRecordingEvent(type: type, reason: reason)
-    
+
+    // Take a thread-safe snapshot of listeners before invoking callbacks
+    listenerLock.lock()
+    let listeners = recordingEventListeners
+    listenerLock.unlock()
+
     // Filter listeners based on their ignore preference
-    recordingEventListeners.forEach { listener in
-      let isExternalGlobalRecording = type == .global && !globalRecordingInitiatedByThisPackage
+    listeners.forEach { listener in
+      let isExternalGlobalRecording = type == .global && !initiatedByPackage
       let shouldIgnore = listener.ignoreRecordingsInitiatedElsewhere && isExternalGlobalRecording
-      
+
       if !shouldIgnore {
         listener.callback(event)
       }
@@ -187,6 +198,8 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
     ignoreRecordingsInitiatedElsewhere: Bool,
     callback: @escaping (ScreenRecordingEvent) -> Void
   ) throws -> Double {
+    listenerLock.lock()
+    defer { listenerLock.unlock() }
     let listener = ScreenRecordingListenerType(
       id: nextListenerId,
       callback: callback,
@@ -198,6 +211,8 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   }
 
   func removeScreenRecordingListener(id: Double) throws {
+    listenerLock.lock()
+    defer { listenerLock.unlock() }
     recordingEventListeners.removeAll { $0.id == id }
   }
 
@@ -253,7 +268,7 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       )
     }
 
-    if recorder.isRecording {
+    if recorder.isRecording || inAppRecordingActive {
       print("Recorder is already recording.")
       return
     }
@@ -290,7 +305,9 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       guard let self = self else { return }
       if let error = error {
         print("❌ Error starting in-app recording:", error.localizedDescription)
-        inAppRecordingActive = false
+        self.inAppRecordingActive = false
+        self.onInAppRecordingFinishedCallback = nil
+        self.removeCameraPreview()
         return
       }
       print("✅ In-app recording started (mic:\(enableMic) camera:\(enableCamera))")
@@ -306,6 +323,15 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   public func stopInAppRecording() throws -> Promise<ScreenRecordingFile?> {
     return Promise.async {
       return await withCheckedContinuation { continuation in
+        guard self.recorder.isRecording else {
+          print("⚠️ stopInAppRecording called while not recording")
+          self.inAppRecordingActive = false
+          self.onInAppRecordingFinishedCallback = nil
+          self.removeCameraPreview()
+          continuation.resume(returning: nil)
+          return
+        }
+
         // build a unique temp URL
         let fileName = "screen_capture_\(UUID().uuidString).mp4"
         let outputURL = FileManager.default.temporaryDirectory
@@ -322,8 +348,14 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
             return
           }
 
+          let finishedCallback = self.onInAppRecordingFinishedCallback
+          self.inAppRecordingActive = false
+          self.onInAppRecordingFinishedCallback = nil
+          self.removeCameraPreview()
+
           if let error = error {
             print("❌ Error writing recording to \(outputURL):", error.localizedDescription)
+            try? FileManager.default.removeItem(at: outputURL)
             continuation.resume(returning: nil)
             return
           }
@@ -331,20 +363,19 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
           do {
             // read file attributes
             let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
-            let asset = AVURLAsset(url: outputURL)
-            let duration = CMTimeGetSeconds(asset.duration)
+            let duration = self.sanitizedDuration(for: outputURL)
 
             // build your ScreenRecordingFile
             let file = ScreenRecordingFile(
               path: outputURL.absoluteString,
               name: outputURL.lastPathComponent,
-              size: attrs[.size] as? Double ?? 0,
+              size: (attrs[.size] as? NSNumber)?.doubleValue ?? 0,
               duration: duration,
               enabledMicrophone: self.recorder.isMicrophoneEnabled
             )
 
             print("✅ Recording finished and saved to:", outputURL.path)
-            self.onInAppRecordingFinishedCallback?(file)
+            finishedCallback?(file)
             continuation.resume(returning: file)
           } catch {
             print("⚠️ Failed to build ScreenRecordingFile:", error.localizedDescription)
@@ -358,23 +389,29 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   public func cancelInAppRecording() throws -> Promise<Void> {
     return Promise.async {
       return await withCheckedContinuation { continuation in
+        self.onInAppRecordingFinishedCallback = nil
+        self.removeCameraPreview()
+
         // If a recording session is in progress, stop it and write out to a temp URL
         if self.recorder.isRecording {
           let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("canceled_\(UUID().uuidString).mp4")
-          self.recorder.stopRecording(withOutput: tempURL) { error in
+          self.recorder.stopRecording(withOutput: tempURL) { [weak self] error in
             if let error = error {
               print("⚠️ Error stopping recording during cancel:", error.localizedDescription)
             } else {
               print("🗑️ In-app recording stopped and wrote to temp URL (canceled):\(tempURL.path)")
             }
 
-            self.safelyClearInAppRecordingFiles()
+            try? FileManager.default.removeItem(at: tempURL)
+            self?.inAppRecordingActive = false
+            self?.safelyClearInAppRecordingFiles()
             print("🛑 In-app recording canceled and buffers cleared")
             continuation.resume(returning: ())
           }
         } else {
           // Not recording, just clear
+          self.inAppRecordingActive = false
           self.safelyClearInAppRecordingFiles()
           print("🛑 In-app recording canceled and buffers cleared (no active recording)")
           continuation.resume(returning: ())
@@ -387,6 +424,8 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
     throws
     -> Double
   {
+    listenerLock.lock()
+    defer { listenerLock.unlock() }
     let listener = Listener(id: nextListenerId, callback: callback)
     broadcastPickerEventListeners.append(listener)
     nextListenerId += 1
@@ -394,13 +433,18 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   }
 
   func removeBroadcastPickerListener(id: Double) throws {
+    listenerLock.lock()
+    defer { listenerLock.unlock() }
     broadcastPickerEventListeners.removeAll { $0.id == id }
   }
 
   /**
    Attaches a micro PickerView button off-screen and presses that button to open the broadcast.
    */
-  func presentGlobalBroadcastModal(enableMicrophone: Bool = true) {
+  func presentGlobalBroadcastModal(
+    enableMicrophone: Bool = true,
+    onError: ((RecordingError) -> Void)? = nil
+  ) {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
 
@@ -411,16 +455,15 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       broadcastPicker.showsMicrophoneButton = enableMicrophone
 
       // ① insert off-screen
-      guard
-        let windowScene = UIApplication.shared
-          .connectedScenes
-          .compactMap({ $0 as? UIWindowScene })
-          .first,
-        let window = windowScene
-          .windows
-          .first(where: { $0.isKeyWindow })
-      else {
+      guard let window = self.findKeyWindow() else {
         print("❌ No key window found, cannot present broadcast picker")
+        self.globalRecordingInitiatedByThisPackage = false
+        onError?(
+          RecordingError(
+            name: "BROADCAST_PICKER_UNAVAILABLE",
+            message: "No active key window found to present the broadcast picker."
+          )
+        )
         return
       }
 
@@ -441,7 +484,20 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
         print("🎯 Broadcast modal marked as showing")
 
         // Notify listeners
-        self.broadcastPickerEventListeners.forEach { $0.callback(.showing) }
+        self.listenerLock.lock()
+        let listeners = self.broadcastPickerEventListeners
+        self.listenerLock.unlock()
+        listeners.forEach { $0.callback(.showing) }
+      } else {
+        broadcastPicker.removeFromSuperview()
+        self.globalRecordingInitiatedByThisPackage = false
+        onError?(
+          RecordingError(
+            name: "BROADCAST_PICKER_UNAVAILABLE",
+            message: "Could not trigger the system broadcast picker button."
+          )
+        )
+        return
       }
 
       // ③ cleanup the picker after some time
@@ -505,13 +561,11 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       return
     }
 
-    // Present the broadcast picker
-    presentGlobalBroadcastModal(enableMicrophone: enableMic)
-    
-    // This is sort of a hack to try and track if the user opened the broadcast modal first
-    // may not be that reliable, because technically they can open this modal and close it without starting a broadcast
+    // Mark intent before presenting picker so early captured notifications attribute correctly
     globalRecordingInitiatedByThisPackage = true
 
+    // Present the broadcast picker
+    presentGlobalBroadcastModal(enableMicrophone: enableMic, onError: onRecordingError)
   }
   // This is a hack I learned through:
   // https://mehmetbaykar.com/posts/how-to-gracefully-stop-a-broadcast-upload-extension/
@@ -542,8 +596,11 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       self.globalRecordingInitiatedByThisPackage = false
 
       // Wait for the specified settle time to allow the broadcast to finish writing the file.
-      let settleTimeNanoseconds = UInt64(settledTimeMs * 1_000_000)  // Convert ms to nanoseconds
-      try? await Task.sleep(nanoseconds: settleTimeNanoseconds)
+      let clampedMs = (settledTimeMs.isFinite && settledTimeMs > 0) ? min(settledTimeMs, 60_000) : 0
+      let settleTimeNanoseconds = UInt64(clampedMs * 1_000_000)  // Convert ms to nanoseconds
+      if settleTimeNanoseconds > 0 {
+        try? await Task.sleep(nanoseconds: settleTimeNanoseconds)
+      }
 
       do {
         return try self.retrieveLastGlobalRecording()
@@ -575,21 +632,27 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       )
     }
 
-    // Expect at most one .mp4; pick it if present
+    // Pick the most recently modified .mp4 if present
     let contents = try fm.contentsOfDirectory(
       at: docsURL,
-      includingPropertiesForKeys: nil,
+      includingPropertiesForKeys: [.contentModificationDateKey],
       options: [.skipsHiddenFiles]
     )
 
-    let mp4s = contents.filter { $0.pathExtension.lowercased() == "mp4" }
+    let mp4s = contents
+      .filter { $0.pathExtension.lowercased() == "mp4" }
+      .sorted { lhs, rhs in
+        let lDate =
+          (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+          ?? .distantPast
+        let rDate =
+          (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+          ?? .distantPast
+        return lDate > rDate
+      }
 
     // If none, return nil
     guard let sourceURL = mp4s.first else { return nil }
-
-    // If there are multiple (unexpected), pick the first and optionally clean extras
-    // You could uncomment the following to delete extras:
-    // for extra in mp4s.dropFirst() { try? fm.removeItem(at: extra) }
 
     // Prepare local caches destination
     let cachesURL = try fm.url(
@@ -607,13 +670,14 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
       )
     }
 
-    // Destination file (use same name; avoid collision by appending timestamp)
+    // Destination file (use same name; avoid collision even within the same second)
     var destinationURL =
       recordingsDir.appendingPathComponent(sourceURL.lastPathComponent)
     if fm.fileExists(atPath: destinationURL.path) {
       let ts = Int(Date().timeIntervalSince1970)
+      let suffix = UUID().uuidString.prefix(8)
       let base = sourceURL.deletingPathExtension().lastPathComponent
-      destinationURL = recordingsDir.appendingPathComponent("\(base)-\(ts).mp4")
+      destinationURL = recordingsDir.appendingPathComponent("\(base)-\(ts)-\(suffix).mp4")
     }
 
     // Copy into caches
@@ -622,9 +686,7 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
     // Build ScreenRecordingFile from the local copy
     let attrs = try fm.attributesOfItem(atPath: destinationURL.path)
     let size = (attrs[.size] as? NSNumber)?.doubleValue ?? 0.0
-
-    let asset = AVURLAsset(url: destinationURL)
-    let duration = CMTimeGetSeconds(asset.duration)
+    let duration = sanitizedDuration(for: destinationURL)
 
     let micEnabled =
       UserDefaults(suiteName: appGroupId)?
@@ -642,35 +704,61 @@ class NitroScreenRecorder: HybridNitroScreenRecorderSpec {
   func safelyClearGlobalRecordingFiles() throws {
     let fm = FileManager.default
 
-    guard let appGroupId = try? getAppGroupIdentifier(),
+    // Clear shared App Group container recordings if an App Group is configured
+    if let appGroupId = try? getAppGroupIdentifier(),
       let docsURL =
         fm
         .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
-        .appendingPathComponent("Library/Documents/", isDirectory: true)
-    else {
-      throw RecorderError.error(
-        name: "APP_GROUP_ACCESS_FAILED",
-        message: "Could not access app group container"
-      )
+        .appendingPathComponent("Library/Documents/", isDirectory: true),
+      fm.fileExists(atPath: docsURL.path)
+    {
+      do {
+        let items = try fm.contentsOfDirectory(at: docsURL, includingPropertiesForKeys: nil)
+        for fileURL in items where fileURL.pathExtension.lowercased() == "mp4" {
+          try fm.removeItem(at: fileURL)
+          print("🗑️ Deleted: \(fileURL.lastPathComponent)")
+        }
+        print("✅ All recording files cleared in \(docsURL.path)")
+      } catch {
+        throw RecorderError.error(
+          name: "CLEANUP_FAILED",
+          message: "Could not clear recording files: \(error.localizedDescription)"
+        )
+      }
     }
 
-    do {
-      guard fm.fileExists(atPath: docsURL.path) else { return }
-      let items = try fm.contentsOfDirectory(at: docsURL, includingPropertiesForKeys: nil)
-      for fileURL in items where fileURL.pathExtension.lowercased() == "mp4" {
-        try fm.removeItem(at: fileURL)
-        print("🗑️ Deleted: \(fileURL.lastPathComponent)")
-      }
-      print("✅ All recording files cleared in \(docsURL.path)")
-    } catch {
-      throw RecorderError.error(
-        name: "CLEANUP_FAILED",
-        message: "Could not clear recording files: \(error.localizedDescription)"
+    // Also clear local copies in Caches/ScreenRecordings
+    if let cachesURL = try? fm.url(
+      for: .cachesDirectory,
+      in: .userDomainMask,
+      appropriateFor: nil,
+      create: false
+    ) {
+      let recordingsDir = cachesURL.appendingPathComponent(
+        "ScreenRecordings", isDirectory: true
       )
+      if fm.fileExists(atPath: recordingsDir.path),
+        let items = try? fm.contentsOfDirectory(at: recordingsDir, includingPropertiesForKeys: nil)
+      {
+        for fileURL in items where fileURL.pathExtension.lowercased() == "mp4" {
+          try? fm.removeItem(at: fileURL)
+        }
+      }
     }
   }
 
   func safelyClearInAppRecordingFiles() {
+    let fm = FileManager.default
+    let tempDir = fm.temporaryDirectory
+    if let items = try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
+      for fileURL in items
+      where fileURL.pathExtension.lowercased() == "mp4"
+        && (fileURL.lastPathComponent.hasPrefix("screen_capture_")
+          || fileURL.lastPathComponent.hasPrefix("canceled_"))
+      {
+        try? fm.removeItem(at: fileURL)
+      }
+    }
     recorder.discardRecording {
       print("✅ In‑app recording discarded")
     }

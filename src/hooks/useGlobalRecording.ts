@@ -1,18 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   addBroadcastPickerListener,
   addScreenRecordingListener,
   retrieveLastGlobalRecording,
 } from '../functions';
 import type { ScreenRecordingFile } from '../types';
-
-/**
- * A "modern" sleep statement.
- *
- * @param ms The number of milliseconds to wait.
- */
-const delay = (ms: number) =>
-  new Promise((resolve) => setTimeout(resolve as () => void, ms));
 
 /**
  * Configuration options for the global recording hook.
@@ -116,40 +108,71 @@ export const useGlobalRecording = (
   props?: GlobalRecordingHookInput
 ): GlobalRecordingHookOutput => {
   const [isRecording, setIsRecording] = useState(false);
+  const propsRef = useRef(props);
+  propsRef.current = props;
+
+  const ignoreRecordingsInitiatedElsewhere =
+    props?.ignoreRecordingsInitiatedElsewhere ?? false;
 
   useEffect(() => {
+    let isMounted = true;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearSettleTimer = () => {
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
+    };
+
     const unsubscribe = addScreenRecordingListener({
-      ignoreRecordingsInitiatedElsewhere:
-        props?.ignoreRecordingsInitiatedElsewhere ?? false,
-      listener: async (event) => {
+      ignoreRecordingsInitiatedElsewhere,
+      listener: (event) => {
         if (event.type === 'withinApp') return;
 
         if (event.reason === 'began') {
+          clearSettleTimer();
           setIsRecording(true);
-          props?.onRecordingStarted?.();
+          propsRef.current?.onRecordingStarted?.();
         } else {
           setIsRecording(false);
-          // We add a small delay after the recording ends to allow the file to finish writing
-          // to disk before trying to fetch it
-          await delay(props?.settledTimeMs ?? 500);
-          const file = retrieveLastGlobalRecording();
-          props?.onRecordingFinished?.(file);
+          clearSettleTimer();
+          const rawSettledTime = propsRef.current?.settledTimeMs;
+          const settledTimeMs =
+            typeof rawSettledTime === 'number' &&
+            Number.isFinite(rawSettledTime) &&
+            rawSettledTime >= 0
+              ? rawSettledTime
+              : 500;
+          // Wait briefly after recording ends so the OS/extension can finish writing the file.
+          settleTimer = setTimeout(() => {
+            settleTimer = undefined;
+            if (!isMounted) return;
+            const file = retrieveLastGlobalRecording();
+            propsRef.current?.onRecordingFinished?.(file);
+          }, settledTimeMs);
         }
       },
     });
 
-    return unsubscribe;
-  }, [props]);
+    return () => {
+      isMounted = false;
+      clearSettleTimer();
+      unsubscribe();
+    };
+  }, [ignoreRecordingsInitiatedElsewhere]);
 
   useEffect(() => {
     const unsubscribe = addBroadcastPickerListener((event) => {
-      event === 'dismissed'
-        ? props?.onBroadcastModalDismissed?.()
-        : props?.onBroadcastModalShown?.();
+      if (event === 'dismissed') {
+        propsRef.current?.onBroadcastModalDismissed?.();
+      } else {
+        propsRef.current?.onBroadcastModalShown?.();
+      }
     });
 
     return unsubscribe;
-  }, [props]);
+  }, []);
 
   return { isRecording };
 };

@@ -18,6 +18,8 @@ import com.margelo.nitro.NitroModules
 import com.margelo.nitro.core.*
 import com.margelo.nitro.nitroscreenrecorder.utils.RecorderUtils
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
@@ -28,22 +30,24 @@ data class Listener<T>(val id: Double, val callback: T)
 @DoNotStrip
 class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
 
-  private lateinit var mediaProjectionManager: MediaProjectionManager
+  private var mediaProjectionManager: MediaProjectionManager? = null
 
   // Global recording properties
   private var globalRecordingService: ScreenRecordingService? = null
   private var isServiceBound = false
   private var lastGlobalRecording: File? = null
+  private var lastGlobalRecordingEnabledMic = false
   private var globalRecordingErrorCallback: ((RecordingError) -> Unit)? = null
   @Volatile
   private var isConsentRequestInFlight = false
 
   private val screenRecordingListeners =
-    mutableListOf<Listener<(ScreenRecordingEvent) -> Unit>>()
-  private var nextListenerId = 0.0
+    CopyOnWriteArrayList<Listener<(ScreenRecordingEvent) -> Unit>>()
+  private val nextListenerId = AtomicLong(0L)
 
   companion object {
     private const val TAG = "NitroScreenRecorder"
+    private const val PREFS_NAME = "nitro_screen_recorder_permissions"
     var sharedRequestCode = 10
     private const val GLOBAL_RECORDING_REQUEST_CODE = 1001
 
@@ -73,6 +77,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
       Log.d(TAG, "🏁 notifyGlobalRecordingFinished called with file: ${file.absolutePath}")
       instance?.let { recorder ->
         recorder.lastGlobalRecording = file
+        recorder.lastGlobalRecordingEnabledMic = enabledMic
         recorder.notifyListeners(event)
       }
     }
@@ -88,13 +93,36 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
 
   init {
     Log.d(TAG, "🚀 NitroScreenRecorder init block started")
+    instance = this
     NitroModules.applicationContext?.let { ctx ->
       mediaProjectionManager =
         ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-      instance = this
       Log.d(TAG, "✅ NitroScreenRecorder initialization complete")
     } ?: run {
       Log.e(TAG, "❌ NitroScreenRecorder: applicationContext was null")
+    }
+  }
+
+  private fun getMediaProjectionManager(ctx: Context): MediaProjectionManager {
+    return mediaProjectionManager ?: (
+      ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+    ).also {
+      mediaProjectionManager = it
+    }
+  }
+
+  private fun safeUnbindService(ctx: Context) {
+    if (!isServiceBound) {
+      globalRecordingService = null
+      return
+    }
+    try {
+      ctx.unbindService(serviceConnection)
+    } catch (error: IllegalArgumentException) {
+      Log.w(TAG, "Screen recording service was already unbound")
+    } finally {
+      globalRecordingService = null
+      isServiceBound = false
     }
   }
 
@@ -116,8 +144,8 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
     ignoreRecordingsInitiatedElsewhere: Boolean,
     callback: (ScreenRecordingEvent) -> Unit
   ): Double {
-    val id = nextListenerId++
-    screenRecordingListeners += Listener(id, callback)
+    val id = nextListenerId.getAndIncrement().toDouble()
+    screenRecordingListeners.add(Listener(id, callback))
     Log.d(
       TAG,
       "👂 Added screen recording listener with ID: $id, total listeners: ${screenRecordingListeners.size}"
@@ -126,7 +154,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
   }
 
   override fun removeScreenRecordingListener(id: Double) {
-    screenRecordingListeners.removeAll { it.id == id }
+    screenRecordingListeners.removeIf { it.id == id }
   }
 
   override fun addBroadcastPickerListener(
@@ -204,11 +232,22 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
     }
   }
 
-  private fun canRequestPermission(permission: String): Boolean {
+  private fun hasPreviouslyRequestedPermission(ctx: Context, permission: String): Boolean {
+    return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getBoolean(permission, false)
+  }
+
+  private fun markPermissionRequested(ctx: Context, permission: String) {
+    ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(permission, true)
+      .apply()
+  }
+
+  private fun canAskAgainForPermission(permission: String): Boolean {
     return NitroModules.applicationContext?.let { ctx ->
       val activity = ctx.currentActivity ?: return false
-      !activity.shouldShowRequestPermissionRationale(permission) ||
-        activity.shouldShowRequestPermissionRationale(permission)
+      activity.shouldShowRequestPermissionRationale(permission)
     } ?: false
   }
 
@@ -223,11 +262,15 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
   private fun getPermission(permission: String): PermissionStatus {
     return NitroModules.applicationContext?.let { ctx ->
       val status = ContextCompat.checkSelfPermission(ctx, permission)
-      var parsed = mapToPermissionStatus(status)
-      if (parsed == PermissionStatus.DENIED && canRequestPermission(permission)) {
-        parsed = PermissionStatus.UNDETERMINED
+      if (status == PackageManager.PERMISSION_GRANTED) {
+        return PermissionStatus.GRANTED
       }
-      parsed
+      val shouldShowRationale = canAskAgainForPermission(permission)
+      if (shouldShowRationale || hasPreviouslyRequestedPermission(ctx, permission)) {
+        PermissionStatus.DENIED
+      } else {
+        PermissionStatus.UNDETERMINED
+      }
     } ?: PermissionStatus.UNDETERMINED
   }
 
@@ -268,11 +311,15 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
         val reqCode = sharedRequestCode++
         val listener = PermissionListener { code, _, results ->
           if (code != reqCode) return@PermissionListener false
+          markPermissionRequested(ctx, permission)
           val raw = results.firstOrNull() ?: PackageManager.PERMISSION_DENIED
           val status = mapToPermissionStatus(raw)
           val canAskAgain =
-            status == PermissionStatus.DENIED && canRequestPermission(permission)
-          cont.resume(createPermissionResponse(status, canAskAgain))
+            status == PermissionStatus.DENIED &&
+              activity.shouldShowRequestPermissionRationale(permission)
+          if (cont.isActive) {
+            cont.resume(createPermissionResponse(status, canAskAgain))
+          }
           true
         }
         activity.requestPermissions(arrayOf(permission), reqCode, listener)
@@ -290,10 +337,22 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
   private suspend fun awaitScreenCaptureConsent(): Pair<Int, Intent> {
     val ctx = NitroModules.applicationContext ?: throw Error("NO_CONTEXT")
     val activity = ctx.currentActivity ?: throw Error("NO_ACTIVITY")
-    val intent = mediaProjectionManager.createScreenCaptureIntent()
+    val intent = getMediaProjectionManager(ctx).createScreenCaptureIntent()
 
     return suspendCancellableCoroutine<Pair<Int, Intent>> { cont ->
+      val previous = globalRecordingContinuation
+      if (previous != null) {
+        globalRecordingContinuation = null
+        previous.resumeWith(
+          Result.failure(Exception("Superseded by a newer screen recording consent request"))
+        )
+      }
       globalRecordingContinuation = cont
+      cont.invokeOnCancellation {
+        if (globalRecordingContinuation === cont) {
+          globalRecordingContinuation = null
+        }
+      }
       activity.startActivityForResult(intent, GLOBAL_RECORDING_REQUEST_CODE)
     }
   }
@@ -301,18 +360,22 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
   private fun requestGlobalRecordingPermission(): Promise<Pair<Int, Intent>> =
     Promise.async { awaitScreenCaptureConsent() }
 
-  private var globalRecordingContinuation: kotlin.coroutines.Continuation<Pair<Int, Intent>>? =
-    null
+  @Volatile
+  private var globalRecordingContinuation:
+    kotlinx.coroutines.CancellableContinuation<Pair<Int, Intent>>? = null
 
   fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     when (requestCode) {
       GLOBAL_RECORDING_REQUEST_CODE -> {
         val continuation = globalRecordingContinuation
         globalRecordingContinuation = null
+        if (continuation == null || !continuation.isActive) {
+          return
+        }
         if (resultCode == Activity.RESULT_OK && data != null) {
-          continuation?.resume(Pair(resultCode, data))
+          continuation.resume(Pair(resultCode, data))
         } else {
-          continuation?.resumeWith(
+          continuation.resumeWith(
             Result.failure(Exception("Global recording permission denied"))
           )
         }
@@ -372,13 +435,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
       hasActiveSession
     } finally {
       if (!hasScreenRecordingSession() && (isServiceBound || didBindService)) {
-        try {
-          ctx.unbindService(serviceConnection)
-        } catch (error: IllegalArgumentException) {
-          Log.w(TAG, "Screen recording consent service was already unbound")
-        }
-        globalRecordingService = null
-        isServiceBound = false
+        safeUnbindService(ctx)
       }
       isConsentRequestInFlight = false
     }
@@ -395,12 +452,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
       action = ScreenRecordingService.ACTION_RELEASE
     }
     ctx.startService(releaseIntent)
-
-    if (isServiceBound) {
-      ctx.unbindService(serviceConnection)
-      globalRecordingService = null
-      isServiceBound = false
-    }
+    safeUnbindService(ctx)
   }
 
   override fun isScreenRecordingConsentGranted(): Boolean {
@@ -447,6 +499,12 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
   ) {
     if (getAuthoritativeSessionState() == ServiceState.RECORDING) {
       Log.w(TAG, "⚠️ Global recording already in progress")
+      onRecordingError(
+        RecordingError(
+          name = "BROADCAST_ALREADY_ACTIVE",
+          message = "A screen recording session is already in progress."
+        )
+      )
       return
     }
     val ctx = NitroModules.applicationContext ?: throw Error("NO_CONTEXT")
@@ -484,7 +542,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
         action = ScreenRecordingService.ACTION_START_RECORDING
         putExtra(ScreenRecordingService.EXTRA_RESULT_CODE, resultCode)
         putExtra(ScreenRecordingService.EXTRA_RESULT_DATA, resultData)
-        putExtra(ScreenRecordingService.EXTRA_ENABLE_MIC, enableMic) // Use the parameter instead of hardcoded true
+        putExtra(ScreenRecordingService.EXTRA_ENABLE_MIC, enableMic)
         putExtra(ScreenRecordingService.EXTRA_USE_PREPARED_CONSENT, false)
       }
 
@@ -498,7 +556,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
         name = "GlobalRecordingStartError",
         message = error.message ?: "Failed to start global recording"
       )
-      onRecordingError(recordingError) // Use the callback parameter directly
+      onRecordingError(recordingError)
     }
   }
 
@@ -515,14 +573,11 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
         action = ScreenRecordingService.ACTION_STOP_RECORDING
       }
       ctx.startService(stopIntent)
+      safeUnbindService(ctx)
 
-      if (isServiceBound) {
-        ctx.unbindService(serviceConnection)
-        globalRecordingService = null
-        isServiceBound = false
-      }
-
-      delay(settledTimeMs.toLong())
+      val safeSettledMs =
+        if (settledTimeMs.isFinite() && settledTimeMs > 0) settledTimeMs.toLong() else 0L
+      delay(safeSettledMs)
 
       return@async retrieveLastGlobalRecording()
     }
@@ -536,7 +591,7 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
           name = file.name,
           size = file.length().toDouble(),
           duration = RecorderUtils.getVideoDuration(file),
-          enabledMicrophone = true // Assume true for global recordings
+          enabledMicrophone = lastGlobalRecordingEnabledMic
         )
       } else {
         null
@@ -546,9 +601,11 @@ class NitroScreenRecorder : HybridNitroScreenRecorderSpec() {
 
   override fun clearRecordingCache() {
     val ctx = NitroModules.applicationContext ?: return
-    // Note: In-app recordings used internal storage. We only clear global now.
-    val globalDir = File(ctx.filesDir, "recordings")
-    RecorderUtils.clearDirectory(globalDir)
+    ctx.externalCacheDir?.let { externalCache ->
+      RecorderUtils.clearDirectory(File(externalCache, "recordings"))
+    }
+    RecorderUtils.clearDirectory(File(ctx.filesDir, "recordings"))
     lastGlobalRecording = null
+    lastGlobalRecordingEnabledMic = false
   }
 }

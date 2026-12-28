@@ -261,7 +261,7 @@ export function startGlobalRecording(input: GlobalRecordingInput): void {
   // On IOS, the user grants microphone permission via a picker toggle
   // button, so we don't need this check first
   if (
-    input.options?.enableMic &&
+    input?.options?.enableMic &&
     isAndroid &&
     getMicrophonePermissionStatus() !== 'granted'
   ) {
@@ -270,7 +270,7 @@ export function startGlobalRecording(input: GlobalRecordingInput): void {
   return NitroScreenRecorderHybridObject.startGlobalRecording(
     input?.options?.enableMic ?? false,
     input?.options?.usePreparedConsent ?? false,
-    input?.onRecordingError
+    input?.onRecordingError ?? (() => {})
   );
 }
 
@@ -281,7 +281,7 @@ export function startGlobalRecording(input: GlobalRecordingInput): void {
  * @platform Android/ios
  * @param options.settledTimeMs A "delay" time to wait before the function
  * tries to retrieve the file from the asset writer. It can take some time
- * to finish completion and correclty return the file. Default = 500ms
+ * to finish completion and correctly return the file. Default = 500ms
  * @example
  * ```typescript
  * const file = await stopGlobalRecording({ settledTimeMs: 1000 });
@@ -291,16 +291,17 @@ export function startGlobalRecording(input: GlobalRecordingInput): void {
  * ```
  */
 export async function stopGlobalRecording(options?: {
-  settledTimeMs: number;
+  settledTimeMs?: number;
 }): Promise<ScreenRecordingFile | undefined> {
   let settledTimeMs = 500;
-  if (options?.settledTimeMs) {
+  if (options?.settledTimeMs !== undefined) {
     if (
       typeof options.settledTimeMs !== 'number' ||
+      !Number.isFinite(options.settledTimeMs) ||
       options.settledTimeMs <= 0
     ) {
       console.warn(
-        'Provided invalid value to `settledTimeMs` in `stopGlobalRecording` function, value will be ignored. Please use a value >0'
+        'Provided invalid value to `settledTimeMs` in `stopGlobalRecording` function, value will be ignored. Please use a finite value > 0'
       );
     } else {
       settledTimeMs = options.settledTimeMs;
@@ -342,8 +343,10 @@ export function retrieveLastGlobalRecording(): ScreenRecordingFile | undefined {
  * @example
  * ```typescript
  * useEffect(() => {
- *  const removeListener = addScreenRecordingListener((event: ScreenRecordingEvent) => {
- *    console.log("Event type:", event.type, "Event reason:", event.reason)
+ *  const removeListener = addScreenRecordingListener({
+ *    listener: (event: ScreenRecordingEvent) => {
+ *      console.log("Event type:", event.type, "Event reason:", event.reason)
+ *    }
  *  });
  * // Later, remove the listener
  * return () => removeListener();
@@ -355,10 +358,9 @@ export function addScreenRecordingListener({
   ignoreRecordingsInitiatedElsewhere = false,
 }: {
   listener: (event: ScreenRecordingEvent) => void;
-  ignoreRecordingsInitiatedElsewhere: boolean;
+  ignoreRecordingsInitiatedElsewhere?: boolean;
 }): () => void {
-  let listenerId: number;
-  listenerId = NitroScreenRecorderHybridObject.addScreenRecordingListener(
+  const listenerId = NitroScreenRecorderHybridObject.addScreenRecordingListener(
     ignoreRecordingsInitiatedElsewhere,
     listener
   );

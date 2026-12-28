@@ -3,6 +3,7 @@ package com.margelo.nitro.nitroscreenrecorder
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaRecorder
@@ -82,6 +83,43 @@ class ScreenRecordingService : Service() {
     fun getService(): ScreenRecordingService = this@ScreenRecordingService
   }
 
+  private fun refreshScreenMetrics() {
+    val metrics = RecorderUtils.initializeScreenMetrics(this)
+    // Round down to even dimensions required by H.264 hardware encoders
+    screenWidth = maxOf((metrics.width / 2) * 2, 2)
+    screenHeight = maxOf((metrics.height / 2) * 2, 2)
+    screenDensity = metrics.density
+  }
+
+  private fun getResultDataExtra(intent: Intent): Intent? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableExtra(EXTRA_RESULT_DATA)
+    }
+  }
+
+  private fun startForegroundWithTypes(forRecording: Boolean, withMicrophone: Boolean) {
+    val notification = createForegroundNotification(forRecording)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && withMicrophone) {
+      startForeground(
+        NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+      )
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      startForeground(
+        NOTIFICATION_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+      )
+    } else {
+      startForeground(NOTIFICATION_ID, notification)
+    }
+  }
+
   override fun onCreate() {
     super.onCreate()
     Log.d(TAG, "🚀 ScreenRecordingService onCreate called")
@@ -91,10 +129,7 @@ class ScreenRecordingService : Service() {
       "Screen Recording",
       "Screen recording notification"
     )
-    val metrics = RecorderUtils.initializeScreenMetrics(this)
-    screenWidth = metrics.width
-    screenHeight = metrics.height
-    screenDensity = metrics.density
+    refreshScreenMetrics()
     updateState(ServiceState.IDLE)
     Log.d(TAG, "✅ ScreenRecordingService created successfully")
   }
@@ -122,8 +157,7 @@ class ScreenRecordingService : Service() {
       ACTION_PREPARE -> {
         val resultCode =
           intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-        @Suppress("DEPRECATION")
-        val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+        val resultData = getResultDataExtra(intent)
 
         Log.d(TAG, "🔑 Prepare projection: resultCode=$resultCode")
 
@@ -144,8 +178,7 @@ class ScreenRecordingService : Service() {
         } else {
           val resultCode =
             intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-          @Suppress("DEPRECATION")
-          val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+          val resultData = getResultDataExtra(intent)
 
           Log.d(
             TAG,
@@ -222,14 +255,15 @@ class ScreenRecordingService : Service() {
     }
 
     try {
-      startForeground(NOTIFICATION_ID, createForegroundNotification(false))
+      startForegroundWithTypes(forRecording = false, withMicrophone = false)
 
       val mediaProjectionManager =
         getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-      mediaProjection =
+      val projection =
         mediaProjectionManager.getMediaProjection(resultCode, resultData)
-
-      mediaProjection?.registerCallback(mediaProjectionCallback, null)
+          ?: throw IllegalStateException("MediaProjection returned null")
+      mediaProjection = projection
+      projection.registerCallback(mediaProjectionCallback, null)
 
       updateState(ServiceState.PREPARED)
       Log.d(TAG, "✅ MediaProjection prepared")
@@ -255,7 +289,11 @@ class ScreenRecordingService : Service() {
     }
 
     try {
+      val projection = mediaProjection
+        ?: throw IllegalStateException("Prepared MediaProjection is no longer available")
       this.enableMic = enableMicrophone
+      refreshScreenMetrics()
+      startForegroundWithTypes(forRecording = true, withMicrophone = enableMicrophone)
 
       val base = applicationContext.externalCacheDir
         ?: applicationContext.filesDir
@@ -273,7 +311,7 @@ class ScreenRecordingService : Service() {
       )
       mediaRecorder?.prepare()
 
-      virtualDisplay = mediaProjection?.createVirtualDisplay(
+      virtualDisplay = projection.createVirtualDisplay(
         "GlobalScreenRecording",
         screenWidth,
         screenHeight,
@@ -288,9 +326,6 @@ class ScreenRecordingService : Service() {
       isRecording = true
       updateState(ServiceState.RECORDING)
 
-      val notificationManager = getSystemService(NotificationManager::class.java)
-      notificationManager.notify(NOTIFICATION_ID, createForegroundNotification(true))
-
       val event = ScreenRecordingEvent(
         type = RecordingEventType.GLOBAL,
         reason = RecordingEventReason.BEGAN
@@ -302,6 +337,7 @@ class ScreenRecordingService : Service() {
       Log.e(TAG, "❌ Error starting recording from prepared: ${e.message}")
       e.printStackTrace()
       isRecording = false
+      currentRecordingFile?.delete()
       cleanupAll()
       stopForeground(STOP_FOREGROUND_REMOVE)
       stopSelf(this.startId)
@@ -331,16 +367,19 @@ class ScreenRecordingService : Service() {
 
     try {
       this.enableMic = enableMicrophone
+      refreshScreenMetrics()
 
-      startForeground(NOTIFICATION_ID, createForegroundNotification(true))
+      startForegroundWithTypes(forRecording = true, withMicrophone = enableMicrophone)
 
       val mediaProjectionManager =
         getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-      mediaProjection =
+      val projection =
         mediaProjectionManager.getMediaProjection(resultCode, resultData)
+          ?: throw IllegalStateException("MediaProjection returned null")
+      mediaProjection = projection
 
       // Register the callback BEFORE creating VirtualDisplay
-      mediaProjection?.registerCallback(mediaProjectionCallback, null)
+      projection.registerCallback(mediaProjectionCallback, null)
 
       // write into the app-specific external cache (no runtime READ_EXTERNAL_STORAGE needed)
       val base = applicationContext.externalCacheDir
@@ -359,7 +398,7 @@ class ScreenRecordingService : Service() {
       ) // 8 Mbps
       mediaRecorder?.prepare()
 
-      virtualDisplay = mediaProjection?.createVirtualDisplay(
+      virtualDisplay = projection.createVirtualDisplay(
         "GlobalScreenRecording",
         screenWidth,
         screenHeight,
@@ -374,9 +413,6 @@ class ScreenRecordingService : Service() {
       isRecording = true
       updateState(ServiceState.RECORDING)
 
-      val notificationManager = getSystemService(NotificationManager::class.java)
-      notificationManager.notify(NOTIFICATION_ID, createForegroundNotification(true))
-
       val event = ScreenRecordingEvent(
         type = RecordingEventType.GLOBAL,
         reason = RecordingEventReason.BEGAN
@@ -388,6 +424,8 @@ class ScreenRecordingService : Service() {
     } catch (e: Exception) {
       Log.e(TAG, "❌ Error starting global recording: ${e.message}")
       e.printStackTrace()
+      isRecording = false
+      currentRecordingFile?.delete()
       val error = RecordingError(
         name = "RecordingStartError",
         message = e.message ?: "Failed to start recording"
@@ -409,10 +447,10 @@ class ScreenRecordingService : Service() {
     }
 
     var recordingFile: File? = null
+    isRecording = false
 
     try {
       mediaRecorder?.stop()
-      isRecording = false
       recordingFile = currentRecordingFile
 
       // Optimize MP4 for streaming (faststart)
@@ -441,6 +479,7 @@ class ScreenRecordingService : Service() {
     } catch (e: Exception) {
       Log.e(TAG, "❌ Error stopping global recording: ${e.message}")
       e.printStackTrace()
+      currentRecordingFile?.delete()
       val error = RecordingError(
         name = "RecordingStopError",
         message = e.message ?: "Failed to stop recording"
@@ -473,19 +512,32 @@ class ScreenRecordingService : Service() {
 
     try {
       virtualDisplay?.release()
+    } catch (e: Exception) {
+      Log.e(TAG, "❌ Error releasing VirtualDisplay: ${e.message}")
+    } finally {
       virtualDisplay = null
-      mediaRecorder?.release()
-      mediaRecorder = null
+    }
 
+    try {
+      mediaRecorder?.release()
+    } catch (e: Exception) {
+      Log.e(TAG, "❌ Error releasing MediaRecorder: ${e.message}")
+    } finally {
+      mediaRecorder = null
+    }
+
+    try {
       // Unregister callback before stopping MediaProjection
       mediaProjection?.unregisterCallback(mediaProjectionCallback)
       mediaProjection?.stop()
-      mediaProjection = null
-
-      Log.d(TAG, "✅ Cleanup completed")
     } catch (e: Exception) {
-      Log.e(TAG, "❌ Error during cleanup: ${e.message}")
+      Log.e(TAG, "❌ Error stopping MediaProjection: ${e.message}")
+    } finally {
+      mediaProjection = null
+      currentRecordingFile = null
     }
+
+    Log.d(TAG, "✅ Cleanup completed")
   }
 
   fun isCurrentlyRecording(): Boolean = getSessionStateSnapshot() == ServiceState.RECORDING
