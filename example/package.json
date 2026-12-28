@@ -10,32 +10,32 @@
     "build:ios": "react-native build-ios --mode Debug"
   },
   "dependencies": {
-    "expo": "57.0.8",
-    "expo-dev-client": "~57.0.9",
-    "expo-status-bar": "~57.0.1",
-    "expo-video": "~57.0.2",
-    "expo-video-metadata": "^1.5.0",
-    "react": "19.2.3",
-    "react-native": "0.86.0",
-    "react-native-nitro-modules": "0.36.1",
+    "expo": "58.1.5",
+    "expo-dev-client": "~58.0.23",
+    "expo-status-bar": "~58.0.6",
+    "expo-video": "~58.0.14",
+    "expo-video-metadata": "^3.1.1",
+    "react": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-nitro-modules": "0.37.2",
     "react-native-nitro-screen-recorder": "*"
   },
   "devDependencies": {
-    "@babel/core": "^7.25.2",
-    "@babel/preset-env": "^7.25.3",
-    "@babel/runtime": "^7.25.0",
-    "@expo/metro-config": "~57.0.0",
-    "@react-native-community/cli": "18.0.0",
-    "@react-native-community/cli-platform-android": "18.0.0",
-    "@react-native-community/cli-platform-ios": "18.0.0",
-    "@react-native/babel-preset": "0.86.0",
-    "@react-native/metro-config": "0.86.0",
-    "@react-native/typescript-config": "0.86.0",
-    "@types/react": "~19.2.3",
-    "react-native-builder-bob": "^0.40.12",
-    "react-native-monorepo-config": "^0.1.9"
+    "@babel/core": "^7.29.21",
+    "@babel/preset-env": "^7.29.20",
+    "@babel/runtime": "^7.29.20",
+    "@expo/metro-config": "~58.0.29",
+    "@react-native-community/cli": "21.1.2",
+    "@react-native-community/cli-platform-android": "21.1.2",
+    "@react-native-community/cli-platform-ios": "21.1.2",
+    "@react-native/babel-preset": "0.88.2",
+    "@react-native/metro-config": "0.88.2",
+    "@react-native/typescript-config": "0.88.2",
+    "@types/react": "~19.3.4",
+    "react-native-builder-bob": "^0.44.2",
+    "react-native-monorepo-config": "^0.4.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.22.2"
   }
 }
