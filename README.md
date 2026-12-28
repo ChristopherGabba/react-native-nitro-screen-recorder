@@ -78,14 +78,14 @@ export default {
 
 | Option                         | Type      | Platform     | Default                                                                                  | Description                                                                                                                           |
 | :----------------------------- | :-------- | :----------- | :--------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
-| `enableCameraPermission`       | `boolean` | iOS          | `true`                                                                                   | Whether to enable camera permission for screen recording with camera overlay                                                          |
-| `cameraPermissionText`         | `string`  | iOS          | `"Allow $(PRODUCT_NAME) to access your camera for screen recording with camera overlay"` | Camera permission description text displayed in iOS permission dialog                                                                 |
-| `enableMicrophonePermission`   | `boolean` | iOS, Android | `true`                                                                                   | Whether to enable microphone permission for screen recording with audio capture                                                       |
-| `microphonePermissionText`     | `string`  | iOS          | `"Allow $(PRODUCT_NAME) to access your microphone for screen recording with audio"`      | Microphone permission description text displayed in iOS permission dialog                                                             |
-| `disableExperimental`          | `boolean` | iOS          | `false`                                                                                  | Whether to disable the experimental Expo appExtensions configuration. When true, skips applying the broadcast extension configuration |
-| `iosBroadcastExtensionTargetName` | `string`  | iOS          | `BroadcastExtension`                                      | The ability to customize the Target Name of the ios Broadcast Extension.
-| `iosExtensionBundleIdentifier` | `string`  | iOS          | `"${PRODUCT_BUNDLE_IDENTIFIER}.BroadcastExtension"`                                      | The ability to customize the Broadcast Extension Bundle Identifier.                                                                   |
-| `iosAppGroupIdentifier`        | `string`  | iOS          | `"group.${PRODUCT_BUNDLE_IDENTIFIER}.screen-recording"`                                  | App Group identifier used to share data between the main app and its extensions                                                       |
+| `enableCameraPermission`       | `boolean` | iOS          | `false`                                                                                  | Whether to add `NSCameraUsageDescription` to `Info.plist` for camera overlay recording                                                |
+| `cameraPermissionText`         | `string`  | iOS          | `"Allow $(PRODUCT_NAME) to access your camera"`                                          | Camera permission description text displayed in iOS permission dialog                                                                 |
+| `enableMicrophonePermission`   | `boolean` | iOS, Android | `false` (iOS) / `true` (Android)                                                         | On iOS, adds `NSMicrophoneUsageDescription` when `true`. On Android, adds `RECORD_AUDIO` and `FOREGROUND_SERVICE_MICROPHONE` unless `false` |
+| `microphonePermissionText`     | `string`  | iOS          | `"Allow $(PRODUCT_NAME) to access your microphone"`                                      | Microphone permission description text displayed in iOS permission dialog                                                             |
+| `disableExperimental`          | `boolean` | iOS          | `false`                                                                                  | Whether to disable the experimental Expo appExtensions configuration. When `true`, skips applying the broadcast extension configuration |
+| `iosBroadcastExtensionTargetName` | `string`  | iOS       | `BroadcastExtension`                                                                     | Customizes the Target Name of the iOS Broadcast Extension                                                                             |
+| `iosExtensionBundleIdentifier` | `string`  | iOS          | `"${PRODUCT_BUNDLE_IDENTIFIER}.${iosBroadcastExtensionTargetName}"`                      | Customizes the Broadcast Extension Bundle Identifier                                                                                  |
+| `iosAppGroupIdentifier`        | `string`  | iOS          | `"group.${PRODUCT_BUNDLE_IDENTIFIER}.screen-recorder"`                                   | App Group identifier used to share data between the main app and its extensions                                                       |
 | `showPluginLogs`               | `boolean` | iOS, Android | `false`                                                                                  | Whether to display detailed plugin logs during the build process                                                                      |
 
 </details>
@@ -114,12 +114,15 @@ Add the following permissions to your `ios/YourApp/Info.plist`:
 2.  Select your main app target
 3.  Go to **Signing & Capabilities**
 4.  Click **+ Capability** and add **App Groups**
-5.  Create a new app group with identifier: `group.com.yourcompany.yourapp.screenrecording`
-6.  Add the App Group identifier to your `Info.plist`:
+5.  Create a new app group with identifier: `group.com.yourcompany.yourapp.screen-recorder`
+6.  Add the App Group identifier (and optional custom extension bundle identifier) to your main app's `Info.plist`:
 
 ```xml
-<key>AppGroupIdentifier</key>
-<string>group.com.yourcompany.yourapp.screenrecording</string>
+<key>BroadcastExtensionAppGroupIdentifier</key>
+<string>group.com.yourcompany.yourapp.screen-recorder</string>
+<!-- Optional if using a custom extension bundle ID instead of $(PRODUCT_BUNDLE_IDENTIFIER).BroadcastExtension -->
+<key>BroadcastExtensionBundleIdentifier</key>
+<string>com.yourcompany.yourapp.BroadcastExtension</string>
 ```
 
 ### 3. Create Broadcast Upload Extension
@@ -131,11 +134,14 @@ Add the following permissions to your `ios/YourApp/Info.plist`:
 
 ### 4. Configure Extension Files
 
-1.  Copy `SampleHandler.swift` from `node_modules/react-native-nitro-screen-recorder/plugin/src/ios/SampleHandler.swift` to your `BroadcastExtension/` folder
-2.  Copy `BroadcastWriter.swift` from `node_modules/react-native-nitro-screen-recorder/plugin/src/ios/BroadcastWriter.swift` to your `BroadcastExtension/` folder
-3.  Update the following values in `SampleHandler.swift`:
-    - Replace `<GROUPIDENTIFIER>` with your app group identifier (e.g., `group.com.yourcompany.yourapp.screenrecording`)
-    - Replace `<SCHEME>` with your app's custom URL scheme
+1.  Copy the extension files from `node_modules/react-native-nitro-screen-recorder/lib/commonjs/expo-plugin/support/broadcastExtensionFiles/` into your `BroadcastExtension/` folder:
+    - `SampleHandler.swift`
+    - `BroadcastWriter.swift`
+    - `BroadcastHelper.h`
+    - `BroadcastHelper.m`
+    - `BroadcastExtension-Bridging-Header.h`
+2.  Set the extension target's **Objective-C Bridging Header** build setting to `BroadcastExtension/BroadcastExtension-Bridging-Header.h`.
+3.  `SampleHandler.swift` reads the App Group identifier automatically from the extension's `Info.plist` key `BroadcastExtensionAppGroupIdentifier`.
 
 ### 5. Configure Extension Settings
 
@@ -160,8 +166,8 @@ Update `BroadcastExtension/Info.plist`:
   <key>RPBroadcastProcessMode</key>
   <string>RPBroadcastProcessModeSampleBuffer</string>
 </dict>
-<key>AppGroupIdentifier</key>
-<string>group.com.yourcompany.yourapp.screenrecording</string>
+<key>BroadcastExtensionAppGroupIdentifier</key>
+<string>group.com.yourcompany.yourapp.screen-recorder</string>
 ```
 
 ### 7. Create Extension Entitlements
@@ -175,7 +181,7 @@ Create `BroadcastExtension/BroadcastExtension.entitlements`:
 <dict>
   <key>com.apple.security.application-groups</key>
   <array>
-    <string>group.com.yourcompany.yourapp.screenrecording</string>
+    <string>group.com.yourcompany.yourapp.screen-recorder</string>
   </array>
 </dict>
 </plist>
@@ -192,6 +198,7 @@ Add the following permissions to `android/app/src/main/AndroidManifest.xml`:
 ```xml
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 <uses-permission android:name="android.permission.RECORD_AUDIO" />
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 ```
@@ -205,8 +212,10 @@ Add the screen recording service to your `AndroidManifest.xml` inside the `<appl
     android:name="com.margelo.nitro.nitroscreenrecorder.ScreenRecordingService"
     android:enabled="true"
     android:exported="false"
-    android:foregroundServiceType="mediaProjection" />
+    android:foregroundServiceType="mediaProjection|microphone" />
 ```
+
+*(If your app does not record microphone audio, omit `FOREGROUND_SERVICE_MICROPHONE` / `RECORD_AUDIO` and use `android:foregroundServiceType="mediaProjection"`.)*
 
 ### 3. Update MainActivity
 
@@ -380,10 +389,10 @@ export default function ScreenRecorderExample() {
   - [`stopGlobalRecording()`](#stopglobalrecording-promisescreenrecordingfile--undefined)
   - [`retrieveLastGlobalRecording()`](#retrievelastglobalrecording-screenrecordingfile--undefined)
 - [Event Listeners](#event-listeners)
-  - [`addScreenRecordingListener()`](#addscreenrecordinglistenerlistener-number)
-  - [`removeScreenRecordingListener(id): void`](#removescreenrecordinglistenerid-void)
+  - [`addScreenRecordingListener()`](#addscreenrecordinglistenerinput---void)
+  - [`addBroadcastPickerListener()`](#addbroadcastpickerlistenerlistener---void)
 - [Utilities](#utilities)
-  - [`clearRecordingCache()`](#clearrecordingcache-void)
+  - [`clearCache()`](#clearcache-void)
 
 ## React Hooks
 
@@ -443,9 +452,9 @@ React hook for monitoring and responding to global screen recording events.
 
 - `onRecordingStarted?: () => void` — Called when a global recording begins.
 - `onRecordingFinished?: (file?: ScreenRecordingFile) => void` — Called after recording ends (with a delay to allow the file to settle).
-- `onBroadcastPickerShown?: () => void` — Called when the broadcast picker on ios is shown.
-- `onBroadcastPickerDismissed?: () => void` — Called with the broadcast picker on ios is dismissed.
-- `ignoreRecordingsInitiatedElsewhere?: boolean - `iOS-only`allows the listener to only callback when the`startGlobalRecording` is called.
+- `onBroadcastModalShown?: () => void` — Called when the broadcast picker modal on iOS is shown.
+- `onBroadcastModalDismissed?: () => void` — Called when the broadcast picker modal on iOS is dismissed.
+- `ignoreRecordingsInitiatedElsewhere?: boolean` — *iOS-only*: allows the listener to only fire for global recordings initiated via `startGlobalRecording`.
 - `settledTimeMs?: number` — Milliseconds to wait after recording end before attempting to retrieve the file. Defaults to 500.
 
 **Returns:** `{ isRecording: boolean }` — whether a global recording is currently active.
@@ -462,10 +471,10 @@ const { isRecording } = useGlobalRecording({
       console.log('finished:', file.path);
     }
   },
-  onBroadcastPickerShown: () => {
+  onBroadcastModalShown: () => {
     console.log('Perform some action');
   },
-  onBroadcastPickerDismissed: () => {
+  onBroadcastModalDismissed: () => {
     console.log('Perform some other action');
   },
   ignoreRecordingsInitiatedElsewhere: false,
@@ -783,7 +792,7 @@ if (lastRecording) {
 
 ## Event Listeners
 
-### `addScreenRecordingListener(listener): () => void`
+### `addScreenRecordingListener(input): () => void`
 
 Adds a listener for screen recording events (began, ended, etc.). Returns a cleanup function to remove the listener when no longer needed.
 
@@ -792,7 +801,7 @@ Adds a listener for screen recording events (began, ended, etc.). Returns a clea
 **Parameters:**
 
 - `listener`: Callback function that receives screen recording events
-- `ignoreRecordingsInitiatedElsewhere?: boolean - `iOS-only` allows the listener to only callback when the`startGlobalRecording` is called.
+- `ignoreRecordingsInitiatedElsewhere?: boolean` — *iOS-only*: allows the listener to only fire for global recordings initiated via `startGlobalRecording`.
 
 **Returns:** Cleanup function to remove the listener
 
@@ -861,7 +870,7 @@ useEffect(() => {
 
 ## Utilities
 
-### `clearRecordingCache(): void`
+### `clearCache(): void`
 
 Clears all cached recording files to free up storage space. This will delete temporary files but not files that have been explicitly saved.
 
@@ -870,9 +879,9 @@ Clears all cached recording files to free up storage space. This will delete tem
 **Example:**
 
 ```ts
-import { clearRecordingCache } from 'react-native-nitro-screen-recorder';
+import { clearCache } from 'react-native-nitro-screen-recorder';
 
-clearRecordingCache(); // Frees up storage by removing temporary recording files
+clearCache(); // Frees up storage by removing temporary recording files
 ```
 
 ## Types
@@ -899,7 +908,10 @@ export interface PermissionState {
 export type GlobalRecordingHookInput = {
   onRecordingStarted?: () => void;
   onRecordingFinished?: (file?: ScreenRecordingFile) => void;
+  onBroadcastModalShown?: () => void;
+  onBroadcastModalDismissed?: () => void;
   settledTimeMs?: number;
+  ignoreRecordingsInitiatedElsewhere?: boolean;
 };
 
 export type GlobalRecordingHookOutput = {
